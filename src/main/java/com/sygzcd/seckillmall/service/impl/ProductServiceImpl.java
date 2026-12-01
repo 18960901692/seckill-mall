@@ -15,6 +15,10 @@ import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -158,6 +162,31 @@ public class ProductServiceImpl implements ProductService {
 
         // 商品不存在时 productDTO 保持 null（EMPTY_MARKER 不赋给返回变量）
         return productDTO;
+    }
+
+    /**
+     * 商品列表：基本信息查 DB，库存逐条走 getStock() 读 Redis 实时值。
+     * 刻意不走 getById 的三级缓存：列表是全量场景，布隆过滤器只收录预热过的商品，
+     * 新上架未预热商品会被误判为不存在；直接 selectList 保证列表完整。
+     * 返回 Map 而非 ProductDTO：列表需要 stock 字段供前端判断是否售罄，
+     * 但 ProductDTO 是缓存层脱敏对象（不含 stock），不能往里加字段污染缓存语义。
+     */
+    @Override
+    public List<Map<String, Object>> listProducts() {
+        List<Product> products = productMapper.selectList(null);
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Product product : products) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", product.getId());
+            item.put("name", product.getName());
+            item.put("price", product.getPrice());
+            item.put("hot", product.getHot());
+            // 实时库存来自 Redis（与秒杀 DECR 同源），DB 的 stock 可能是扣减前的旧值
+            item.put("stock", getStock(product.getId()));
+            item.put("createTime", product.getCreateTime());
+            result.add(item);
+        }
+        return result;
     }
 
     @Override

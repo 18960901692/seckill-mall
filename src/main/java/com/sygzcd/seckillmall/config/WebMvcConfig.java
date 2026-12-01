@@ -33,6 +33,8 @@ public class WebMvcConfig implements WebMvcConfigurer {
                         "/api/user/login",
                         "/api/user/register",
                         "/api/blacklist/**",
+                        // 支付宝异步回调：支付宝服务器没有本地 Session，靠验签防伪造
+                        "/api/pay/notify",
                         "/doc.html",
                         "/webjars/**",
                         "/swagger-resources/**",
@@ -49,6 +51,8 @@ public class WebMvcConfig implements WebMvcConfigurer {
                         "/api/user/login",
                         "/api/user/register",
                         "/api/test/**",
+                        // 支付宝异步回调无 Session，必须排除登录拦截；安全性由验签保证
+                        "/api/pay/notify",
                         "/doc.html",
                         "/webjars/**",
                         "/swagger-resources/**",

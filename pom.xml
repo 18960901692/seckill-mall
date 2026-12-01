@@ -124,6 +124,20 @@
             <version>5.0.1</version>
         </dependency>
 
+        <!-- 支付宝 SDK：沙箱当面付 precreate / query，证书模式 RSA2 签名 -->
+        <dependency>
+            <groupId>com.alipay.sdk</groupId>
+            <artifactId>alipay-sdk-java</artifactId>
+            <version>4.40.1097.ALL</version>
+        </dependency>
+
+        <!-- 证书模式依赖：支付宝根证书为国密 SM2 曲线，JDK 自带 provider 解析不了，需 BouncyCastle -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcprov-jdk18on</artifactId>
+            <version>1.78</version>
+        </dependency>
+
         <!-- Lombok -->
         <dependency>
             <groupId>org.projectlombok</groupId>

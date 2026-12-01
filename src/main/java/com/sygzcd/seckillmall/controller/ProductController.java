@@ -10,6 +10,9 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.List;
+import java.util.Map;
+
 @Tag(name = "商品模块", description = "商品查询接口")
 @RestController
 @RequestMapping("/api/product")
@@ -17,6 +20,12 @@ public class ProductController {
 
     @Autowired
     private ProductService productService;
+
+    @Operation(summary = "查询商品列表", description = "返回全部商品及 Redis 实时库存，供前端首页展示")
+    @GetMapping("/list")
+    public Result<List<Map<String, Object>>> list() {
+        return Result.success(productService.listProducts());
+    }
 
     @Operation(summary = "查询商品详情")
     @GetMapping("/{id}")

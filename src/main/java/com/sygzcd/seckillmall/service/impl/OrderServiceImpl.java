@@ -161,6 +161,35 @@ public class OrderServiceImpl implements OrderService {
         return result;
     }
 
+    /**
+     * 支付宝支付成功后的状态流转（系统侧调用，无用户 Session）
+     * 与 payOrder 的区别：不校验用户归属（异步回调没有登录态），但仍靠 WHERE status=0 幂等。
+     * 该方法可能被调用多次（回调重试 + 主动轮询），重复调用返回 false 而不是抛异常。
+     */
+    @Override
+    public boolean markPaidByAlipay(String orderNo, String alipayTradeNo) {
+        Orders order = getByOrderNo(orderNo);
+        if (order == null) {
+            log.warn("支付宝回调订单不存在，订单号: {}", orderNo);
+            return false;
+        }
+        if (order.getStatus() != 0) {
+            // 已支付/已取消：幂等返回，不重复流转
+            log.info("支付宝回调订单已处理，跳过，订单号: {}, 当前状态: {}", orderNo, order.getStatus());
+            return false;
+        }
+
+        // 用支付宝交易号作为流水号，便于与支付宝对账
+        int affected = ordersMapper.payOrderByAlipay(orderNo, alipayTradeNo);
+        if (affected > 0) {
+            log.info("支付宝支付成功，订单状态流转完成，订单号: {}, 支付宝交易号: {}", orderNo, alipayTradeNo);
+            return true;
+        }
+        // 并发场景：另一请求（回调 or 轮询 or 超时取消）先完成了流转
+        log.info("支付宝回调竞争失败（已被其他请求处理），订单号: {}", orderNo);
+        return false;
+    }
+
     @Override
     public List<Orders> getUserOrders(Long userId, int page, int size) {
         Page<Orders> pageObj = new Page<>(page, size);

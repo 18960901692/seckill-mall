@@ -99,3 +99,20 @@ management:
   endpoint:
     health:
       show-details: never
+
+# 支付宝沙箱（当面付 precreate / query）
+# 资金类接口必须用「证书模式」加签：APPID + 应用私钥 + 三份证书（见 certs/ 目录）
+# APPID 和私钥不写死在文件里，从环境变量或 .env 注入；未配置时支付接口给出明确提示
+alipay:
+  app-id: ${ALIPAY_APP_ID:}
+  # 应用私钥（PKCS8/RSA2），与 appPublicCert.crt 中的公钥配对，用于请求签名
+  private-key: ${ALIPAY_PRIVATE_KEY:}
+  # 三份证书：应用公钥证书 / 支付宝公钥证书 / 支付宝根证书
+  # 证书模式 SDK 会自动带上 app_cert_sn 与 alipay_root_cert_sn，无需手动配公钥字符串
+  app-cert-path: ${ALIPAY_APP_CERT_PATH:certs/appPublicCert.crt}
+  alipay-public-cert-path: ${ALIPAY_ALIPAY_PUBLIC_CERT_PATH:certs/alipayPublicCert.crt}
+  root-cert-path: ${ALIPAY_ROOT_CERT_PATH:certs/alipayRootCert.crt}
+  # 沙箱网关（官方固定值）
+  gateway: https://openapi-sandbox.dl.alipaydev.com/gateway.do
+  # 异步通知地址：支付宝服务器要能公网访问，本地开发留空 → 只用 query 轮询查单
+  notify-url: ${ALIPAY_NOTIFY_URL:}

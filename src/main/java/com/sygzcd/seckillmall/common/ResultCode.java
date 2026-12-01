@@ -29,6 +29,9 @@ public enum ResultCode {
     LOGIN_FAIL(2002, "用户名或密码错误"),
     // 答题业务（3xxx）
     ANSWER_REPEAT(3001, "该题已作答，请勿重复提交"),
+    // 支付业务（4xxx，支付宝沙箱）
+    PAY_ERROR(4001, "支付处理失败"),
+    PAY_NOT_CONFIGURED(4002, "支付未配置"),
     BLACK_LISTED(403, "已被加入黑名单，请联系管理员");
 
     private final Integer code;

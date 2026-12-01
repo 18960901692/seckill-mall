@@ -27,7 +27,15 @@ public interface OrderService {
      * 数据库条件更新 WHERE status=0 保证支付幂等
      */
     PayResultDTO payOrder(String orderNo, Long userId);
-    
+
+    /**
+     * 支付宝支付成功后的状态流转（系统侧调用，无用户 Session）
+     * 用 DB 条件更新 WHERE status=0 保证幂等；支付宝交易号写入 transaction_id 用于对账
+     *
+     * @return true=本次流转成功；false=订单已处理或不存在（幂等，不抛异常）
+     */
+    boolean markPaidByAlipay(String orderNo, String alipayTradeNo);
+
     /**
      * 查询用户订单列表（分页）
      */
