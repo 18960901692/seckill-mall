@@ -14,7 +14,7 @@ import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ThreadPoolExecutor;
+import java.util.Set;
 
 /**
  * 答题异步服务
@@ -33,9 +33,6 @@ public class AnswerAsyncServiceImpl implements AnswerAsyncService {
 
     @Autowired
     private RankService rankService;
-
-    @Autowired
-    private ThreadPoolExecutor bizExecutor;
 
     private static final String ANSWER_QUEUE_KEY = "answer:queue";
     private static final String PROCESSING_QUEUE_KEY = "answer:queue:processing";
@@ -73,12 +70,19 @@ public class AnswerAsyncServiceImpl implements AnswerAsyncService {
             throw e;
         }
 
-        // 通过首答判定后才更新排行榜积分（异步，不阻塞提交请求）
-        bizExecutor.execute(() -> {
-            if (correct) {
-                rankService.addScore(userId, 10);
-            }
-        });
+        // 通过首答判定后更新排行榜积分。
+        // 这里同步执行 ZINCRBY（亚毫秒级）而非走线程池：submit 接口要返回"最新积分"，
+        // 异步加分存在读不到自己刚加的分竞态（首次答对会返回旧值/null）；Redis 单线程顺序执行，同步后读必见写。
+        // 重活（批量落库）仍在 @Scheduled 定时任务异步完成，主线程阻塞可忽略。
+        if (correct) {
+            rankService.addScore(userId, 10);
+        }
+    }
+
+    @Override
+    public Set<String> getAnsweredQuestionIds(Long userId) {
+        Set<String> members = stringRedisTemplate.opsForSet().members(ANSWERED_KEY_PREFIX + userId);
+        return members == null ? java.util.Collections.emptySet() : members;
     }
 
     /**
