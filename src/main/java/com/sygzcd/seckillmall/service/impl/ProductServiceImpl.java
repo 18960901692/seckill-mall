@@ -1,7 +1,9 @@
 package com.sygzcd.seckillmall.service.impl;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.sygzcd.seckillmall.common.BusinessException;
 import com.sygzcd.seckillmall.common.ProductDTO;
+import com.sygzcd.seckillmall.common.ResultCode;
 import com.sygzcd.seckillmall.config.CacheInvalidateConfig;
 import com.sygzcd.seckillmall.entity.Product;
 import com.sygzcd.seckillmall.mapper.ProductMapper;
@@ -47,6 +49,8 @@ public class ProductServiceImpl implements ProductService {
     private static final String PRODUCT_KEY = "product:";
     private static final String STOCK_KEY = "seckill:stock:";
     private static final String LOCK_KEY = "lock:product:";
+    /** 与 SeckillServiceImpl 共用同一把商品级分布式锁 */
+    private static final String SECKILL_LOCK_KEY = "seckill:lock:";
     /** 空值标记 key 前缀：与 product:{id} 隔离，避免污染 ProductDTO 反序列化 */
     private static final String EMPTY_KEY_PREFIX = "product:empty:";
     /** 空值缓存 TTL：60s 基础 + 0~30s 随机，挡住布隆误判流量，同时避免新上架商品被长期挡住 */
@@ -217,8 +221,22 @@ public class ProductServiceImpl implements ProductService {
 
     @Override
     public void warmUpProduct(Long id) {
-        Product product = productMapper.selectById(id);
-        if (product != null) {
+        String lockKey = SECKILL_LOCK_KEY + id;
+        RLock lock = redissonClient.getLock(lockKey);
+        boolean locked = false;
+        try {
+            // 与秒杀共用同一把商品锁：避免把锁外读到的旧库存写回 Redis，造成库存虚增
+            locked = lock.tryLock(3, 10, TimeUnit.SECONDS);
+            if (!locked) {
+                throw new BusinessException(ResultCode.SECKILL_BUSY, "商品正在秒杀中，请稍后再预热");
+            }
+
+            // 锁内重查 MySQL：库存与版本以锁内最新值为准
+            Product product = productMapper.selectById(id);
+            if (product == null) {
+                return;
+            }
+
             String key = PRODUCT_KEY + id;
             String stockKey = STOCK_KEY + id;
             ProductDTO dto = toDTO(product);
@@ -237,6 +255,13 @@ public class ProductServiceImpl implements ProductService {
 
             // 商品信息预热到 Caffeine（存 ProductDTO，不含库存）
             caffeineCache.put(key, dto);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new BusinessException(ResultCode.SECKILL_BUSY, "预热被中断，请稍后重试");
+        } finally {
+            if (locked && lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
     }
 

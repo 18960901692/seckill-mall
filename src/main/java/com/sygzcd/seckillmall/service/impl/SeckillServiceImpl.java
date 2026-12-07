@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * 秒杀服务实现
- * 完整链路：布隆过滤器 → 用户防重(Redis SETNX + DB兜底) → 三级缓存查库存 → 分布式锁 → Redis预扣 → MySQL乐观锁 → 延时消息
+ * 完整链路：布隆过滤器 → 用户防重(Redis SETNX + 有效订单唯一约束兜底) → 三级缓存查库存 → 分布式锁 → Redis预扣 → MySQL乐观锁 → 延时消息
  */
 @Slf4j
 @Service
@@ -70,7 +70,7 @@ public class SeckillServiceImpl implements SeckillService {
             throw new BusinessException(ResultCode.PRODUCT_NOT_FOUND);
         }
 
-        // 2. 用户防重检查（双重保障）
+        // 2. 用户防重检查
         // 2.1 Redis SETNX：高性能快速拦截，99% 的重复请求在此被挡住
         String userKey = USER_SECKILL_KEY + productId + ":" + userId;
         Boolean added = stringRedisTemplate.opsForValue()
@@ -79,13 +79,8 @@ public class SeckillServiceImpl implements SeckillService {
             throw new BusinessException(ResultCode.REPEAT_ORDER, "你已经抢过了，请勿重复操作");
         }
 
-        // 2.2 DB 兜底检查：防止 Redis TTL 过期或故障导致的重复下单
-        // 只查 status IN (0,1) 的有效订单，已取消（status=2）的允许重购
-        Orders existing = ordersMapper.selectValidOrder(userId, productId);
-        if (existing != null) {
-            stringRedisTemplate.delete(userKey);
-            throw new BusinessException(ResultCode.REPEAT_ORDER, "你已经有该商品的订单，请勿重复下单");
-        }
+        // 2.2 DB 兜底：不在热路径 SELECT，交由订单表 uk_active_user_product 唯一约束兜底。
+        // 插入冲突会在 createOrder 事务中抛 DuplicateKeyException，由下方 catch 转成重复下单。
 
         // 3. 三级缓存查库存（快速失败）
         Integer stock = productService.getStock(productId);
@@ -152,7 +147,7 @@ public class SeckillServiceImpl implements SeckillService {
                     throw new BusinessException(ResultCode.STOCK_EMPTY, "手慢了，商品已售罄");
                 }
 
-                // 创建订单（Redis防重key + DB状态检查 双重保障幂等）
+                // 创建订单（Redis 防重 key + 有效订单唯一约束兜底幂等）
                 // 金额采用快照设计：下单时从商品表复制价格到订单表，避免商品调价影响历史订单
                 String orderNo = UUID.randomUUID().toString().replace("-", "").substring(0, 32);
                 Orders newOrder = new Orders();
@@ -182,7 +177,7 @@ public class SeckillServiceImpl implements SeckillService {
         } catch (Exception e) {
             log.error("秒杀下单异常，用户ID: {}, 商品ID: {}", userId, productId, e);
             compensateRedis(stockKey, userKey, redisDeducted, committed);
-            // 唯一索引冲突兜底：order_no唯一索引冲突（UUID碰撞概率极低，主要靠Redis防重key）
+            // 唯一索引冲突兜底：order_no 碰撞（概率极低）或有效订单唯一约束冲突
             if (e instanceof DuplicateKeyException) {
                 throw new BusinessException(ResultCode.REPEAT_ORDER);
             }

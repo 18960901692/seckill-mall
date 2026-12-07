@@ -1,5 +1,6 @@
 package com.sygzcd.seckillmall.controller;
 
+import com.sygzcd.seckillmall.annotation.RequireAdmin;
 import com.sygzcd.seckillmall.common.BusinessException;
 import com.sygzcd.seckillmall.common.ProductDTO;
 import com.sygzcd.seckillmall.common.Result;
@@ -44,7 +45,8 @@ public class ProductController {
         return Result.success(stock);
     }
 
-    @Operation(summary = "预热商品到缓存")
+    @RequireAdmin
+    @Operation(summary = "预热商品到缓存（管理员）")
     @PostMapping("/{id}/warmup")
     public Result<Void> warmUp(@PathVariable Long id) {
         productService.warmUpProduct(id);

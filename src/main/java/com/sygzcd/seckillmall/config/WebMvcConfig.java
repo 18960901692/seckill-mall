@@ -63,7 +63,7 @@ public class WebMvcConfig implements WebMvcConfigurer {
         // 管理员权限拦截器：在登录拦截器之后执行
         // 对路径下的接口通过 @RequireAdmin 注解标记管理员敏感操作
         registry.addInterceptor(adminInterceptor)
-                .addPathPatterns("/api/blacklist/**", "/api/admin/**")
+                .addPathPatterns("/api/blacklist/**", "/api/admin/**", "/api/product/*/warmup")
                 .order(2);
     }
 }

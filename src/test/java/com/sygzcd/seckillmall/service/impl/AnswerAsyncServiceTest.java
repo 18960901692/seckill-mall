@@ -19,8 +19,6 @@ import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.ListOperations;
 import org.springframework.data.redis.core.SetOperations;
 
-import java.util.concurrent.ThreadPoolExecutor;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
@@ -49,9 +47,6 @@ class AnswerAsyncServiceTest {
 
     @Mock
     private RankService rankService;
-
-    @Mock
-    private ThreadPoolExecutor bizExecutor;
 
     @Mock
     private SetOperations<String, String> setOps;
@@ -96,7 +91,6 @@ class AnswerAsyncServiceTest {
             // 验证：不加分、不入队
             verify(rankService, never()).addScore(anyLong(), anyInt());
             verify(listOps, never()).rightPush(anyString(), anyString());
-            verify(bizExecutor, never()).execute(any(Runnable.class));
         }
 
         @Test
@@ -111,15 +105,13 @@ class AnswerAsyncServiceTest {
 
             service.submitAnswerAsync(userId, questionId, true);
 
-            // 验证：入队 + 异步加分任务被提交
+            // 验证：入队 + 同步加分（ZINCRBY 亚毫秒级，同步执行保证 submit 返回的"最新积分"读到刚加的分）
             verify(listOps).rightPush(eq("answer:queue"), contains("1:100:1"));
-            verify(bizExecutor).execute(any(Runnable.class));
-            // 注意：RankService.addScore 在 bizExecutor 的 Runnable 里，这里 mock 了 executor，不会真执行
-            // 所以 verify 不检查 rankService，而是检查 executor.execute 被调（间接证明"加分路径被触发"）
+            verify(rankService).addScore(eq(userId), eq(10.0));
         }
 
         @Test
-        @DisplayName("非正确答案不加分：bizExecutor.execute 里不调 rankService.addScore")
+        @DisplayName("非正确答案不加分")
         void incorrectAnswerNoScore() {
             Long userId = 1L;
             Long questionId = 100L;
@@ -130,9 +122,8 @@ class AnswerAsyncServiceTest {
             service.submitAnswerAsync(userId, questionId, false);
 
             verify(listOps).rightPush(eq("answer:queue"), contains("1:100:0"));
-            // executor.execute 被调，但我们不能深入 Runnable 内部验证——
-            // 不过正确答案才会走 addScore，非正确答案 Runnable 里的 if(correct) 是 false
-            verify(bizExecutor).execute(any(Runnable.class));
+            // 非正确答案：不调 addScore
+            verify(rankService, never()).addScore(anyLong(), anyInt());
         }
     }
 

@@ -117,7 +117,7 @@
 ### 4.2 并发控制
 
 - **双层防超卖**：Redisson 分布式锁（`tryLock(3, 10, SECONDS)`）+ MySQL 乐观锁 version
-- **用户防重**：Redis `SetIfAbsent` 快速过滤（TTL 1h）+ DB 状态查询兜底，双重保障防止重复下单；已取消订单允许重新秒杀
+- **用户防重**：Redis `SetIfAbsent` 快速过滤（TTL 1h）+ 订单表有效订单唯一约束（status 0/1）兜底，双重保障防止重复下单；已取消订单允许重新秒杀
 - **滑动窗口限流**：Redis ZSet + Lua 脚本保证"判断 + 计数"原子执行，秒杀接口 10000 次/秒
 
 ### 4.3 订单状态机
@@ -236,7 +236,7 @@ seckill-mall
 mysql -u root -p < sql/schema.sql
 ```
 
-脚本创建 `seckill_mall` 库、4 张表、8 个索引，插入 1 个秒杀商品和 1 个管理员账号。
+脚本创建 `seckill_mall` 库、5 张表、9 个索引，插入 1 个秒杀商品、1 个管理员账号和 16 道题。
 
 **3) 配置环境变量**
 
@@ -395,7 +395,7 @@ curl -s -b cookie.txt "$BASE/api/rank/top?n=10"
 | 用户 | POST | `/api/user/logout` | 登录 | 退出 |
 | 商品 | GET | `/api/product/{id}` | 登录 | 商品详情 |
 | 商品 | GET | `/api/product/{id}/stock` | 登录 | 实时库存 |
-| 商品 | POST | `/api/product/{id}/warmup` | 登录 | 手动预热 |
+| 商品 | POST | `/api/product/{id}/warmup` | **管理员** | 手动预热（与秒杀共用分布式锁） |
 | 秒杀 | POST | `/api/seckill/{productId}` | 登录 | 秒杀下单（限流 10000/s） |
 | 订单 | GET | `/api/order/{orderNo}` | 登录 | 订单详情 |
 | 订单 | POST | `/api/order/{orderNo}/cancel` | 登录 | 取消未支付订单 |
@@ -499,14 +499,16 @@ curl -s -b cookie.txt "$BASE/api/rank/top?n=10"
 |------|------|------|
 | `uk_order_no` | order_no | 下单幂等 |
 | `uk_transaction_id` | transaction_id | 支付幂等 |
-| `idx_user_product_status` | (user_id, product_id, status) | 秒杀防重兜底 |
+| `idx_user_product_status` | (user_id, product_id, status) | 订单辅助查询（原防重兜底） |
+| `uk_active_user_product` | active_order_key（生成列） | 有效订单唯一约束（status 0/1） |
 | `idx_status_ct` | (status, create_time) | 订单对账 |
 
 ### 11.3 其他表
 
 - `user`：`uk_username` 唯一索引；password 存 BCrypt 密文
 - `answer_record`：`uk_user_question (user_id, question_id)` 唯一索引，消费幂等
+- `question`：题库表，保存题干、四个选项、正确答案与解析；答案不下发前端，提交后由服务端判题
 
 ### 11.4 初始化数据
 
-product id=1001，`Java并发编程实战课`，¥99.00，库存 100，hot=1；admin 管理员账号。
+product id=1001，`Java并发编程实战课`，¥99.00，库存 100，hot=1；admin 管理员账号（admin/admin123）；题库 16 道题。

@@ -43,7 +43,9 @@ public class UserCacheService {
     @Autowired
     private RedissonClient redissonClient;
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    /** 使用 Spring 管理的 ObjectMapper（已注册 JavaTimeModule），可正确序列化 UserDTO.createTime */
+    @Autowired
+    private ObjectMapper objectMapper;
 
     /**
      * 根据 ID 查询用户（带三级缓存）
