@@ -191,8 +191,12 @@ public class AlipayService {
     /** 密钥未配置时给出明确提示，避免 SDK 底层异常让人摸不着头脑 */
     private void checkConfigured() {
         if (!alipayConfig.isConfigured()) {
+            // 证书模式：appId / 私钥必须配；三份证书默认在 certs/ 下（路径有默认值，也可用环境变量覆盖）。
+            // 旧文案误写成 ALIPAY_PUBLIC_KEY，实际 yaml 里没有这个变量，照着配永远不生效。
             throw new BusinessException(ResultCode.PAY_ERROR,
-                    "支付宝沙箱未配置：请在 .env 配置 ALIPAY_APP_ID / ALIPAY_PRIVATE_KEY / ALIPAY_PUBLIC_KEY");
+                    "支付宝沙箱未配置：请在 .env 配置 ALIPAY_APP_ID / ALIPAY_PRIVATE_KEY，"
+                            + "并把三份证书放到 certs/ 目录（或用 ALIPAY_APP_CERT_PATH / "
+                            + "ALIPAY_ALIPAY_PUBLIC_CERT_PATH / ALIPAY_ROOT_CERT_PATH 指定路径）");
         }
     }
 

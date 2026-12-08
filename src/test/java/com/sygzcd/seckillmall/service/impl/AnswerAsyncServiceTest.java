@@ -15,9 +15,9 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
-import org.springframework.data.redis.core.ListOperations;
-import org.springframework.data.redis.core.SetOperations;
+import org.springframework.data.redis.core.script.RedisScript;
+
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -25,12 +25,13 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 /**
- * AnswerAsyncServiceImpl 纯单元测试（H-1：答题无限刷分）
+ * AnswerAsyncServiceImpl 纯单元测试（H-1：答题无限刷分 + P1：首答崩溃窗口）
  *
  * 核心验证：
- * 1. 同一题目 SADD 返回 0（已存在）→ 抛 3001 ANSWER_REPEAT，不入队、不加分
- * 2. questionId 非法（null/<=0）→ 抛 400 PARAM_ERROR
- * 3. 首次提交 → 入队 + 加分路径
+ * 1. Lua 返回 0（已答过）→ 抛 3001 ANSWER_REPEAT
+ * 2. Lua 返回 1（首次）→ 三条命令由脚本原子执行（判重+入队+加分），不额外调 rankService
+ * 3. questionId 非法（null/<=0）→ 抛 400 PARAM_ERROR，且不碰 Redis
+ * 4. 脚本入参 KEYS/ARGV 顺序正确（防止改脚本时参数错位）
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -45,27 +46,15 @@ class AnswerAsyncServiceTest {
     @Mock
     private AnswerRecordMapper answerRecordMapper;
 
-    @Mock
-    private RankService rankService;
-
-    @Mock
-    private SetOperations<String, String> setOps;
-
-    @Mock
-    private ListOperations<String, String> listOps;
-
-    @Mock
-    private ValueOperations<String, String> valueOps;
-
     @BeforeEach
     void setUp() {
-        when(stringRedisTemplate.opsForSet()).thenReturn(setOps);
-        when(stringRedisTemplate.opsForList()).thenReturn(listOps);
-        when(stringRedisTemplate.opsForValue()).thenReturn(valueOps);
+        // Lua 脚本改造后，submit 路径走 stringRedisTemplate.execute(...)，不再用 opsForSet/opsForList
+        when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), any(), any(), any(), any()))
+                .thenReturn(1L);
     }
 
     // ================================================================
-    // 场景 1：SADD 返回 0（已答过）→ 抛 ANSWER_REPEAT
+    // 场景 1：Lua 返回 0（已答过）
     // ================================================================
 
     @Nested
@@ -73,62 +62,41 @@ class AnswerAsyncServiceTest {
     class DuplicatePrevention {
 
         @Test
-        @DisplayName("同一题目 SADD 返回 0 → 不加分、不入队、抛 3001")
+        @DisplayName("Lua 返回 0 → 抛 3001 ANSWER_REPEAT")
         void repeatSubmissionThrows3001() {
-            Long userId = 1L;
-            Long questionId = 100L;
+            when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), any(), any(), any(), any()))
+                    .thenReturn(0L);
 
-            // SADD 返回 0 = 成员已存在（已答过）
-            when(setOps.add("answered:1", "100")).thenReturn(0L);
-
-            assertThatThrownBy(() -> service.submitAnswerAsync(userId, questionId, true))
+            assertThatThrownBy(() -> service.submitAnswerAsync(1L, 100L, true))
                     .isInstanceOf(BusinessException.class)
-                    .satisfies(ex -> {
-                        BusinessException be = (BusinessException) ex;
-                        assertThat(be.getCode()).isEqualTo(ResultCode.ANSWER_REPEAT.getCode());
-                    });
-
-            // 验证：不加分、不入队
-            verify(rankService, never()).addScore(anyLong(), anyInt());
-            verify(listOps, never()).rightPush(anyString(), anyString());
+                    .satisfies(ex -> assertThat(((BusinessException) ex).getCode())
+                            .isEqualTo(ResultCode.ANSWER_REPEAT.getCode()));
         }
 
         @Test
-        @DisplayName("首次提交 SADD 返回 1 → 入队 + 加分")
-        void firstTimeSubmissionEnqueuesAndScores() {
-            Long userId = 1L;
-            Long questionId = 100L;
+        @DisplayName("Lua 返回 1（首次答对）→ 判重+入队+加分全部在脚本内完成")
+        void firstTimeSubmissionExecutesScript() {
+            service.submitAnswerAsync(1L, 100L, true);
 
-            // SADD 返回 1 = 新成员，首次答
-            when(setOps.add("answered:1", "100")).thenReturn(1L);
-            when(listOps.rightPush(anyString(), anyString())).thenReturn(1L);
-
-            service.submitAnswerAsync(userId, questionId, true);
-
-            // 验证：入队 + 同步加分（ZINCRBY 亚毫秒级，同步执行保证 submit 返回的"最新积分"读到刚加的分）
-            verify(listOps).rightPush(eq("answer:queue"), contains("1:100:1"));
-            verify(rankService).addScore(eq(userId), eq(10.0));
+            // 脚本入参：KEYS=[answered:1, answer:queue, rank:score]，ARGV=[100, 1:100:1, 10, 1]
+            verify(stringRedisTemplate).execute(any(RedisScript.class),
+                    eq(List.of("answered:1", "answer:queue", RankService.RANK_KEY)),
+                    eq("100"), eq("1:100:1"), eq("10"), eq("1"));
         }
 
         @Test
-        @DisplayName("非正确答案不加分")
-        void incorrectAnswerNoScore() {
-            Long userId = 1L;
-            Long questionId = 100L;
+        @DisplayName("答对传 ARGV[3]=10，答错传 0（Lua 内跳过 ZINCRBY）")
+        void incorrectAnswerPassesZeroScore() {
+            service.submitAnswerAsync(1L, 100L, false);
 
-            when(setOps.add("answered:1", "100")).thenReturn(1L);
-            when(listOps.rightPush(anyString(), anyString())).thenReturn(1L);
-
-            service.submitAnswerAsync(userId, questionId, false);
-
-            verify(listOps).rightPush(eq("answer:queue"), contains("1:100:0"));
-            // 非正确答案：不调 addScore
-            verify(rankService, never()).addScore(anyLong(), anyInt());
+            verify(stringRedisTemplate).execute(any(RedisScript.class),
+                    eq(List.of("answered:1", "answer:queue", RankService.RANK_KEY)),
+                    eq("100"), eq("1:100:0"), eq("0"), eq("1"));
         }
     }
 
     // ================================================================
-    // 场景 2：questionId 非法 → 抛 PARAM_ERROR
+    // 场景 2：questionId 非法 → 抛 PARAM_ERROR，且不碰 Redis
     // ================================================================
 
     @Nested
@@ -136,51 +104,43 @@ class AnswerAsyncServiceTest {
     class ParamValidation {
 
         @Test
-        @DisplayName("questionId=null → 400")
+        @DisplayName("questionId=null → 400，不碰 Redis")
         void nullQuestionIdThrows() {
             assertThatThrownBy(() -> service.submitAnswerAsync(1L, null, true))
                     .isInstanceOf(BusinessException.class)
-                    .satisfies(ex -> {
-                        BusinessException be = (BusinessException) ex;
-                        assertThat(be.getCode()).isEqualTo(ResultCode.PARAM_ERROR.getCode());
-                    });
+                    .satisfies(ex -> assertThat(((BusinessException) ex).getCode())
+                            .isEqualTo(ResultCode.PARAM_ERROR.getCode()));
             verifyNoInteractions(stringRedisTemplate);
         }
 
         @Test
-        @DisplayName("questionId<=0 → 400")
+        @DisplayName("questionId<=0 → 400，不碰 Redis")
         void nonPositiveQuestionIdThrows() {
             assertThatThrownBy(() -> service.submitAnswerAsync(1L, -1L, true))
                     .isInstanceOf(BusinessException.class)
-                    .satisfies(ex -> {
-                        BusinessException be = (BusinessException) ex;
-                        assertThat(be.getCode()).isEqualTo(ResultCode.PARAM_ERROR.getCode());
-                    });
+                    .satisfies(ex -> assertThat(((BusinessException) ex).getCode())
+                            .isEqualTo(ResultCode.PARAM_ERROR.getCode()));
+            verifyNoInteractions(stringRedisTemplate);
         }
     }
 
     // ================================================================
-    // 场景 3：入队失败 → 回滚首答标记
+    // 场景 3：Redis 异常上抛（原子脚本不存在"标记残留但入队失败"的中间态）
     // ================================================================
 
     @Nested
-    @DisplayName("入队失败回滚首答标记")
-    class RollbackOnEnqueueFail {
+    @DisplayName("Redis 异常上抛")
+    class RedisFailure {
 
         @Test
-        @DisplayName("SADD 成功但 RPUSH 失败 → SREM 回滚，重新抛异常")
-        void enqueueFailureRollsBackAnsweredFlag() {
-            Long userId = 1L;
-            Long questionId = 100L;
+        @DisplayName("execute 抛异常 → 原样上抛，不吞掉让用户误以为成功")
+        void redisFailurePropagates() {
+            when(stringRedisTemplate.execute(any(RedisScript.class), anyList(), any(), any(), any(), any()))
+                    .thenThrow(new RuntimeException("Redis 连接断开"));
 
-            when(setOps.add("answered:1", "100")).thenReturn(1L);
-            when(listOps.rightPush(anyString(), anyString())).thenThrow(new RuntimeException("Redis 连接断开"));
-
-            assertThatThrownBy(() -> service.submitAnswerAsync(userId, questionId, true))
-                    .isInstanceOf(RuntimeException.class);
-
-            // 验证：回滚首答标记
-            verify(setOps).remove("answered:1", "100");
+            assertThatThrownBy(() -> service.submitAnswerAsync(1L, 100L, true))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasMessage("Redis 连接断开");
         }
     }
 }

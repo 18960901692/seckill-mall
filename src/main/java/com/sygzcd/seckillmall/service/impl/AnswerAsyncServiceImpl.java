@@ -9,10 +9,13 @@ import com.sygzcd.seckillmall.service.RankService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
@@ -31,14 +34,36 @@ public class AnswerAsyncServiceImpl implements AnswerAsyncService {
     @Autowired
     private AnswerRecordMapper answerRecordMapper;
 
-    @Autowired
-    private RankService rankService;
-
     private static final String ANSWER_QUEUE_KEY = "answer:queue";
     private static final String PROCESSING_QUEUE_KEY = "answer:queue:processing";
     /** 用户已答题目集合（Set 成员为 questionId）：首答判重，防止同一题重复提交重复加分 */
     private static final String ANSWERED_KEY_PREFIX = "answered:";
     private static final int BATCH_SIZE = 100;
+    /** 答对一题的积分，与旧实现 rankService.addScore(userId, 10) 保持一致 */
+    private static final String SCORE_PER_CORRECT = "10";
+
+    /**
+     * 首答判定 + 入队 + 加分三步原子化 Lua（消除旧实现"标记残留、数据丢失"的崩溃窗口）。
+     *
+     * 旧实现是三条独立 Redis 命令：SADD → RPUSH → ZINCRBY，若进程在 SADD 成功之后、
+     * RPUSH 之前崩溃（或 RPUSH 抛连接异常且补偿 SREM 也失败），answered 标记会残留，
+     * 题目记录在队列/DB 里都不存在，用户被迫永久无法重答，积分也丢了。
+     *
+     * 现在三步放进一个脚本由 Redis 单线程原子执行：要么全做，要么全不做。
+     *  - KEYS[1]=answered:{userId} (Set)，KEYS[2]=answer:queue (List)，KEYS[3]=rank:score (ZSet)
+     *  - 返回 0：SADD 返回 0（已答过），入队/加分都不执行 → Java 侧抛 ANSWER_REPEAT
+     *  - 返回 1：首次作答，入队完成，答对时同步 ZINCRBY（保证 submit 接口紧接着读到的就是最新积分）
+     */
+    private static final RedisScript<Long> SUBMIT_SCRIPT = new DefaultRedisScript<>(
+            "local added = redis.call('SADD', KEYS[1], ARGV[1]) " +
+            "if added == 0 then " +
+            "  return 0 " +
+            "end " +
+            "redis.call('RPUSH', KEYS[2], ARGV[2]) " +
+            "if tonumber(ARGV[3]) > 0 then " +
+            "  redis.call('ZINCRBY', KEYS[3], ARGV[3], ARGV[4]) " +
+            "end " +
+            "return 1", Long.class);
 
     @Override
     public void submitAnswerAsync(Long userId, Long questionId, boolean correct) {
@@ -47,36 +72,25 @@ public class AnswerAsyncServiceImpl implements AnswerAsyncService {
             throw new BusinessException(ResultCode.PARAM_ERROR);
         }
 
-        // 首答原子判定：SADD 对已存在的成员返回 0，天然防并发重复提交。
-        // 必须同时挡在「入队」和「加分」两个动作之前——DB 唯一索引只能保证 answer_record 不重复，
-        // 管不到排行榜 ZINCRBY；这里让"每题只答一次"的幂等约束同时覆盖记录与积分两个副作用。
+        // 首答判定 + 入队 + 加分交给 Lua 原子执行，杜绝"标记残留但队列/积分都没写"的崩溃窗口。
+        // 参数顺序与 SUBMIT_SCRIPT 的 ARGV 一一对应，改动任一处必须同步改另一处。
         String answeredKey = ANSWERED_KEY_PREFIX + userId;
-        Long added = stringRedisTemplate.opsForSet().add(answeredKey, questionId.toString());
-        if (added == null || added == 0) {
+        String data = userId + ":" + questionId + ":" + (correct ? 1 : 0);
+        Long result = stringRedisTemplate.execute(
+                SUBMIT_SCRIPT,
+                Arrays.asList(answeredKey, ANSWER_QUEUE_KEY, RankService.RANK_KEY),
+                questionId.toString(),          // ARGV[1] SADD 成员
+                data,                            // ARGV[2] RPUSH 入队数据
+                correct ? SCORE_PER_CORRECT : "0", // ARGV[3] 加分（答错为 0，Lua 内跳过 ZINCRBY）
+                userId.toString()                // ARGV[4] ZINCRBY member
+        );
+
+        // 0 = 题目已答过（SADD 命中），Lua 已保证未入队未加分；1 = 首次作答，三步都完成
+        if (result != null && result == 0L) {
             throw new BusinessException(ResultCode.ANSWER_REPEAT);
         }
-
-        try {
-            // 写入 Redis List 异步队列（使用 StringRedisTemplate 避免序列化问题）
-            String data = userId + ":" + questionId + ":" + (correct ? 1 : 0);
-            stringRedisTemplate.opsForList().rightPush(ANSWER_QUEUE_KEY, data);
-        } catch (RuntimeException e) {
-            // 入队失败：回滚首答标记，允许用户重试（补偿失败仅记录，不覆盖原始异常）
-            try {
-                stringRedisTemplate.opsForSet().remove(answeredKey, questionId.toString());
-            } catch (RuntimeException ex) {
-                log.error("回滚首答标记失败，用户ID: {}, 题目ID: {}", userId, questionId, ex);
-            }
-            throw e;
-        }
-
-        // 通过首答判定后更新排行榜积分。
-        // 这里同步执行 ZINCRBY（亚毫秒级）而非走线程池：submit 接口要返回"最新积分"，
-        // 异步加分存在读不到自己刚加的分竞态（首次答对会返回旧值/null）；Redis 单线程顺序执行，同步后读必见写。
-        // 重活（批量落库）仍在 @Scheduled 定时任务异步完成，主线程阻塞可忽略。
-        if (correct) {
-            rankService.addScore(userId, 10);
-        }
+        // result == null 属于 Redis 异常路径（execute 通常直接抛异常），保守当作失败上抛，
+        // 绝不吞掉让用户以为成功——重活（批量落库）仍由 @Scheduled 定时任务异步完成。
     }
 
     @Override

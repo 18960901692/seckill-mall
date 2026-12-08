@@ -24,6 +24,9 @@ import java.util.List;
 @Tag(name = "订单接口", description = "订单查询、取消相关接口")
 public class OrderController {
 
+    /** 单页最大条数，防止 size 传超大值触发全表扫描 */
+    private static final int MAX_PAGE_SIZE = 100;
+
     @Autowired
     private OrderService orderService;
 
@@ -114,6 +117,13 @@ public class OrderController {
         Long userId = (Long) request.getSession().getAttribute("userId");
         if (userId == null) {
             return Result.fail(401, "未登录");
+        }
+
+        // 分页边界校验：page/size 直接喂给 MyBatis-Plus Page，size 无上界时传 1000000
+        // 会触发大查询拖垮 DB。与 AdminProductController 一致，业务异常交 GlobalExceptionHandler。
+        if (page < 1 || size < 1 || size > MAX_PAGE_SIZE) {
+            throw new BusinessException(ResultCode.PARAM_ERROR,
+                    "page 从 1 开始，size 范围 1~" + MAX_PAGE_SIZE);
         }
 
         // 异常交由 GlobalExceptionHandler 统一处理

@@ -18,7 +18,8 @@ public class RankServiceImpl implements RankService {
     @Autowired
     private StringRedisTemplate stringRedisTemplate;
 
-    private static final String RANK_KEY = "rank:score";
+    /** 与答题 Lua 脚本共用 RankService.RANK_KEY，杜绝两处字面量漂移 */
+    private static final String RANK_KEY = RankService.RANK_KEY;
 
     @Override
     public void addScore(Long userId, double score) {

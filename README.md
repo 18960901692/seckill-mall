@@ -166,7 +166,7 @@
 ### 4.7 答题异步与排行榜
 
 - **异步批量落库**：Redis List 收集答题记录，每 5 秒定时批量写入 DB
-- **首答判重**：入队前 `SADD answered:{userId} {questionId}`，已答过直接返回 3001；首答判定同时覆盖记录与积分两个副作用
+- **首答判重**：Lua 脚本把 `SADD answered:{userId} {questionId}` 判重、`RPUSH` 入队、答对 `ZINCRBY` 加分三步原子执行，已答过返回 3001；消除旧实现"标记残留但数据丢失"的崩溃窗口
 - **幂等写入**：`uk_user_question` 唯一索引 + `ON DUPLICATE KEY UPDATE`
 - **可靠队列**：`RPOPLPUSH` 原子转移至处理队列，落库成功后才删除
 - **积分排行榜**：正确答题得 10 分，写入 Redis ZSet
@@ -420,7 +420,7 @@ curl -s -b cookie.txt "$BASE/api/rank/top?n=10"
 | Key | 类型 | TTL | 说明 |
 |-----|------|-----|------|
 | `product:{id}` | String | 30min ± 5min | 商品详情（不含 stock/version），热点商品永不过期 |
-| `seckill:stock:{productId}` | String | - | 实时库存计数器 |
+| `seckill:stock:{productId}` | String | - | 实时库存计数器（不设 TTL；未命中时回源 MySQL 回填也必须持 `seckill:lock:{id}`，与秒杀/对账串行） |
 | `lock:product:{id}` | - | - | 商品缓存重建互斥锁 |
 
 ### 9.2 秒杀与订单

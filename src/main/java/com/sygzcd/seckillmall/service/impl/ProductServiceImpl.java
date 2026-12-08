@@ -197,26 +197,51 @@ public class ProductServiceImpl implements ProductService {
     public Integer getStock(Long id) {
         String key = STOCK_KEY + id;
 
-        // 第一层：Redis（实时库存，秒杀一致性保证）
-        // 使用 StringRedisTemplate 读取，确保与 DECR/INCR 操作一致
+        // 第一层：无锁快路径，命中直接返回。秒杀 DECR、对账 SET 写的都是这个 key，
+        // 读命中即可拿到与扣减同源的实时库存，绝大多数请求走这里。
         String stockStr = stringRedisTemplate.opsForValue().get(key);
         if (stockStr != null) {
             return Integer.parseInt(stockStr);
         }
 
-        // 第二层：MySQL（Redis 未初始化时回填，返回后后续请求走 Redis）
-        Product product = productMapper.selectById(id);
-        if (product != null) {
-            Integer stock = product.getStock();
-            // 使用 StringRedisTemplate 写入，确保值为纯数字字符串
-            // 随机TTL防止缓存雪崩：基础30分钟 + 随机0-5分钟
-            long baseTtl = 30 * 60;
-            long randomTtl = ThreadLocalRandom.current().nextLong(0, 5 * 60);
-            stringRedisTemplate.opsForValue().set(key, String.valueOf(stock), baseTtl + randomTtl, TimeUnit.SECONDS);
-            return stock;
-        }
+        // 第二层：Redis 未命中需要回填，必须持与秒杀/对账同一把商品锁，否则会破坏
+        // 「Redis 库存写入都在 seckill:lock:{id} 内」的不变量：
+        //   A 锁外读到 MySQL stock=10 → B 锁内 DECR 到 9 并提交 MySQL → A 的 SET 晚落写回 10，
+        //   Redis 虚高 1，多卖一件。
+        RLock lock = redissonClient.getLock(SECKILL_LOCK_KEY + id);
+        boolean locked = false;
+        try {
+            locked = lock.tryLock(3, 10, TimeUnit.SECONDS);
+            if (!locked) {
+                // 拿不到锁说明秒杀/对账正在操作该商品：只读 MySQL 真相源做快速失败判断，
+                // 绝不写 Redis（写了就可能覆盖锁内刚 DECR 的值）。下一次请求再走回填。
+                Product product = productMapper.selectById(id);
+                return product == null ? 0 : product.getStock();
+            }
 
-        return 0;
+            // 双重检查：等锁期间可能已被其他线程回填
+            stockStr = stringRedisTemplate.opsForValue().get(key);
+            if (stockStr != null) {
+                return Integer.parseInt(stockStr);
+            }
+
+            // 锁内读 MySQL 并回填。库存是实时计数器，刻意不设 TTL：
+            // 一旦过期就得回填，回填又回到这个竞态；一致性由秒杀/取消/对账在同一把锁下维护，
+            // 异常偏差由 StockReconcileService 每 60s 以 MySQL 为准校正。
+            Product product = productMapper.selectById(id);
+            Integer stock = product == null ? 0 : product.getStock();
+            stringRedisTemplate.opsForValue().set(key, String.valueOf(stock));
+            return stock;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            // 中断时同样只读 MySQL，不写 Redis
+            Product product = productMapper.selectById(id);
+            return product == null ? 0 : product.getStock();
+        } finally {
+            if (locked && lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
     }
 
     @Override
