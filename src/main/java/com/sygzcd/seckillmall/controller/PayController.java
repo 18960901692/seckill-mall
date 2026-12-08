@@ -107,10 +107,16 @@ public class PayController {
             log.warn("支付宝通知订单不存在: {}", orderNo);
             return "failure";
         }
-        // 金额校验：防止篡改金额（沙箱也建议做）
+        // 金额校验：缺失即失败，绝不能因为字段缺失而绕过校验直接放行。
+        // 回调已过验签、TRADE_SUCCESS 必带金额，这里做的是防御纵深——
+        // 一旦字段缺失就返回 failure 让支付宝重试，同时阻止任何状态流转。
         try {
             String notifyAmount = params.get("total_amount");
-            if (notifyAmount != null && order.getAmount().compareTo(new java.math.BigDecimal(notifyAmount)) != 0) {
+            if (notifyAmount == null || notifyAmount.isBlank()) {
+                log.error("支付宝通知缺少金额字段，订单号: {}", orderNo);
+                return "failure";
+            }
+            if (order.getAmount().compareTo(new java.math.BigDecimal(notifyAmount)) != 0) {
                 log.error("支付宝通知金额不符，订单号: {}, 本地: {}, 通知: {}",
                         orderNo, order.getAmount(), notifyAmount);
                 return "failure";

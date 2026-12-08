@@ -389,7 +389,7 @@ curl -s -b cookie.txt "$BASE/api/rank/top?n=10"
 
 | 模块 | 方法 | 路径 | 权限 | 说明 |
 |------|------|------|------|------|
-| 用户 | POST | `/api/user/register` | 公开 | 注册（BCrypt） |
+| 用户 | POST | `/api/user/register` | 公开 | 注册（用户名 3~32 位字母数字下划线；密码 6~72 字节 UTF-8；BCrypt 加密） |
 | 用户 | POST | `/api/user/login` | 公开 | 登录 |
 | 用户 | GET | `/api/user/current` | 登录 | 获取当前用户 |
 | 用户 | POST | `/api/user/logout` | 登录 | 退出 |
